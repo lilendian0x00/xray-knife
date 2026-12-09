@@ -47,10 +47,15 @@ func (e *Examiner) examineProbe(ctx context.Context, r Result, p protocol.Prober
 	if rtt.Count > 1 {
 		r.appendReason(fmt.Sprintf("rtt min/avg/max/jitter %d/%d/%d/%d ms", rtt.Min, rtt.Avg, rtt.Max, rtt.Jitter))
 	}
-	if e.DoSpeedtest || e.DoIPInfo {
+	if e.DoSpeedtest || e.DoIPInfo || e.DoCarryCheck {
 		// No HTTP path through this proxy: the fields keep their defaults, and
-		// the reason says so instead of leaving them unexplained.
-		r.appendReason(fmt.Sprintf("speedtest and ip lookup not applicable to %s", r.ProtocolInfo.Protocol))
+		// the reason says so instead of leaving them unexplained. A required
+		// carry check never fails the config for it.
+		what := "speedtest and ip lookup"
+		if e.DoCarryCheck {
+			what = "speedtest, ip lookup and carry check"
+		}
+		r.appendReason(fmt.Sprintf("%s not applicable to %s", what, r.ProtocolInfo.Protocol))
 	}
 	return r, nil
 }

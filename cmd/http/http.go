@@ -73,6 +73,13 @@ type Config struct {
 	PingInterval        uint16
 	BindInterface       string
 
+	// Carry check: after the delay test passes, each config must download
+	// CarryAmount KB within CarryTimeout ms. CarryURLs is comma-separated.
+	Carry        bool
+	CarryAmount  uint64
+	CarryTimeout uint16
+	CarryURLs    string
+
 	// ProbeSamples is the round trips MTProto measures per test.
 	ProbeSamples int
 
@@ -150,8 +157,31 @@ func validateConfig(cfg *Config) error {
 			customlog.Printf(customlog.Warning, "--speedtest is disabled in ping mode.\n")
 			cfg.Speedtest = false
 		}
+		if cfg.Carry {
+			customlog.Printf(customlog.Warning, "--carry is disabled in ping mode.\n")
+			cfg.Carry = false
+		}
+	}
+	if cfg.Carry {
+		if cfg.CarryAmount < 1 || cfg.CarryAmount > 100000 {
+			return fmt.Errorf("--carry-amount must be within 1-100000 KB, got %d", cfg.CarryAmount)
+		}
+		if cfg.CarryTimeout < 100 {
+			return fmt.Errorf("--carry-timeout must be at least 100ms, got %d", cfg.CarryTimeout)
+		}
 	}
 	return nil
+}
+
+// splitURLs splits a comma-separated flag value, dropping blank entries.
+func splitURLs(s string) []string {
+	var out []string
+	for _, raw := range strings.Split(s, ",") {
+		if u := strings.TrimSpace(raw); u != "" {
+			out = append(out, u)
+		}
+	}
+	return out
 }
 
 // buildEndpointPanel resolves the test panel from the flags, or nil to keep the
@@ -196,6 +226,11 @@ func examinerOptions(config *Config, panel []pkghttp.EndpointCheck) pkghttp.Opti
 		SuccessThreshold:       config.SuccessThreshold,
 		SpeedtestKbAmount:      config.SpeedtestAmount,
 		SpeedtestTimeout:       config.SpeedtestTimeout,
+		DoCarryCheck:           config.Carry,
+		RequireCarry:           config.Carry,
+		CarryKbAmount:          config.CarryAmount,
+		CarryTimeout:           config.CarryTimeout,
+		CarryURLs:              splitURLs(config.CarryURLs),
 		BindInterface:          config.BindInterface,
 		ProbeSamples:           config.ProbeSamples,
 		Fragment:               config.Fragment,
@@ -779,6 +814,9 @@ func handleSingleConfig(ctx context.Context, examiner *pkghttp.Examiner, config 
 	if err != nil {
 		customlog.Printf(customlog.Failure, "%v\n", err)
 		printFailureKind(&res)
+		if res.Carry != "" {
+			customlog.Printf(customlog.Failure, "%s\n", carryLine(&res, config.CarryAmount))
+		}
 		return singleConfigError(res)
 	}
 
@@ -789,6 +827,9 @@ func handleSingleConfig(ctx context.Context, examiner *pkghttp.Examiner, config 
 
 	if res.Delay >= 0 {
 		customlog.Printf(customlog.Success, "Real Delay: %dms\n\n", res.Delay)
+	}
+	if res.Carry != "" {
+		customlog.Printf(customlog.Success, "%s\n", carryLine(&res, config.CarryAmount))
 	}
 	for _, line := range probeSampleLines(&res, config.ProbeSamples) {
 		customlog.Printf(customlog.Success, "%s\n", line)
@@ -833,6 +874,16 @@ func singleConfigError(res pkghttp.Result) error {
 	return exitcode.New(exitcode.NothingPassed, errors.New(msg))
 }
 
+// carryLine renders the carry check's outcome, e.g. "Carry: 256 KB in 0.42 s",
+// or, when it fell short, what arrived and why each URL failed.
+func carryLine(res *pkghttp.Result, wantKB uint64) string {
+	secs := float64(res.CarryMs) / 1000
+	if res.Carry == "ok" {
+		return fmt.Sprintf("Carry: %d KB in %.2f s", res.CarryBytes/1000, secs)
+	}
+	return fmt.Sprintf("Carry: %d KB of %d KB in %.2f s (%s)", res.CarryBytes/1000, wantKB, secs, res.CarryError)
+}
+
 // probeSampleLines summarizes a native probe's samples for one config. HTTP
 // results, failures and single-sample runs have nothing to add.
 func probeSampleLines(res *pkghttp.Result, requested int) []string {
@@ -873,6 +924,9 @@ func printConfiguration(config *Config, totalConfigs int, panel []pkghttp.Endpoi
 	)
 	if config.ProbeSamples > 1 {
 		fmt.Printf("%s: %d\n", color.RedString("Probe samples"), config.ProbeSamples)
+	}
+	if config.Carry {
+		fmt.Printf("%s: %d KB within %dms\n", color.RedString("Carry check"), config.CarryAmount, config.CarryTimeout)
 	}
 	if config.Fragment.FragmentsTCP() {
 		fmt.Printf("%s: %s\n", color.RedString("Fragment"), config.Fragment.String())
@@ -929,6 +983,12 @@ func addFlags(cmd *cobra.Command, config *Config) {
 	flags.Uint64Var(&config.SpeedtestAmount, "amount", 10000, "Download and upload amount (KB). A transfer that outlives --speedtest-timeout is measured on what moved within the window.")
 	flags.Uint16Var(&config.SpeedtestTimeout, "speedtest-timeout", 30, "Measurement window for each speedtest direction (seconds). Slow links report the throughput reached within it instead of 0.")
 	flags.StringVar(&config.SpeedtestURL, "speedtest-url", "", "Speed test target: an https origin speaking Cloudflare's /__down and /__up, or a file URL to download (upload skipped). Default speed.cloudflare.com")
+
+	// Carry check flags
+	flags.BoolVar(&config.Carry, "carry", false, "Require each config to download --carry-amount KB within --carry-timeout after the delay test passes. Catches links that answer small requests but freeze on real traffic")
+	flags.Uint64Var(&config.CarryAmount, "carry-amount", pkghttp.DefaultCarryKB, "Carry check payload (KB)")
+	flags.Uint16Var(&config.CarryTimeout, "carry-timeout", pkghttp.DefaultCarryTimeout, "Time budget per carry URL (ms), dial included")
+	flags.StringVar(&config.CarryURLs, "carry-urls", "", "Comma-separated carry URLs, tried in order; {n} becomes the payload in bytes, others are read with a Range request. Default: speed.cloudflare.com, then a Hetzner speed file")
 
 	// DPI evasion on the first hop
 	flags.StringVar(&config.FragmentSpec, "fragment", "", "Split the TLS ClientHello to evade SNI filtering, as packets,length[,interval] (e.g. tlshello,100-200,10-20). \"off\" disables")

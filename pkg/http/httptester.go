@@ -480,9 +480,10 @@ func SemanticDeduplicateLinks(c core.Core, links []string) ([]string, int) {
 }
 
 // optionalCSVColumns came after the first released result schema (RTT
-// sampling, then the trace colo/warp fields, then failure_kind). A file written without some of
-// them stays readable and appendable in its own shape.
-var optionalCSVColumns = []string{"rtt_min", "rtt_avg", "rtt_max", "jitter", "rtt_samples", "colo", "warp", "failure_kind"}
+// sampling, then the trace colo/warp fields, then failure_kind, then the carry
+// check). A file written without some of them stays readable and appendable in
+// its own shape.
+var optionalCSVColumns = []string{"rtt_min", "rtt_avg", "rtt_max", "jitter", "rtt_samples", "colo", "warp", "failure_kind", "carry", "carry_bytes", "carry_ms", "carry_error"}
 
 // AppendResultsToCSV appends a batch, writing the header only for a new file.
 // An existing file keeps its own schema. An unrecognized header is rejected.

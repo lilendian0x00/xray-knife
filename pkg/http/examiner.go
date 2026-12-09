@@ -12,6 +12,7 @@ import (
 	"net/http/httptrace"
 	"net/url"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -67,6 +68,12 @@ type Result struct {
 	// constants): blocked on the way (dns-poisoned, tcp-reset, tls-reset…)
 	// versus a dead server or wrong config. Empty for passed results.
 	FailureKind string `csv:"failure_kind" json:"failureKind,omitempty"`
+	// Carry check outcome (see CheckCarry): "" when it did not run, "ok" or
+	// "short". Appended last, like the fields above.
+	Carry      string `csv:"carry" json:"carry,omitempty"`
+	CarryBytes int64  `csv:"carry_bytes" json:"carryBytes,omitempty"`
+	CarryMs    int64  `csv:"carry_ms" json:"carryMs,omitempty"`
+	CarryError string `csv:"carry_error" json:"carryError,omitempty"`
 }
 
 // appendReason adds a note to Reason, keeping any note already recorded.
@@ -214,6 +221,16 @@ type Examiner struct {
 	SpeedtestTimeout  uint16
 	Retries           uint8
 
+	// Carry check: after the probe passes, download CarryKbAmount KB within
+	// CarryTimeout ms through the tunnel (see CheckCarry). RequireCarry fails a
+	// config that falls short; without it the outcome is only recorded.
+	// Zero values mean the defaults.
+	DoCarryCheck  bool
+	RequireCarry  bool
+	CarryKbAmount uint64
+	CarryTimeout  uint16 // ms
+	CarryURLs     []string
+
 	// BindInterface pins outbound core dials to a specific OS interface.
 	// Empty disables binding.
 	BindInterface string
@@ -278,6 +295,12 @@ type Options struct {
 	Retries           uint8           `json:"retries"`
 	BindInterface     string          `json:"bindInterface,omitempty"`
 	ProbeSamples      int             `json:"probeSamples,omitempty"`
+	// Carry check (see Examiner). Zero values mean the defaults.
+	DoCarryCheck  bool     `json:"carry"`
+	RequireCarry  bool     `json:"carryRequired"` // fail the config when it falls short
+	CarryKbAmount uint64   `json:"carryAmount"`
+	CarryTimeout  uint16   `json:"carryTimeout"` // ms
+	CarryURLs     []string `json:"carryURLs"`
 	// Fragment splits the first hop's TLS handshake (see pkg/core/fragment).
 	// FragmentSpec is the "packets,length[,interval]" string form, used when
 	// Fragment is nil (handy for JSON clients).
@@ -349,6 +372,17 @@ func NewExaminer(opts Options) (*Examiner, error) {
 
 	e.Retries = opts.Retries
 	e.BindInterface = opts.BindInterface
+
+	e.DoCarryCheck = opts.DoCarryCheck
+	e.RequireCarry = opts.RequireCarry
+	e.CarryKbAmount = opts.CarryKbAmount
+	e.CarryTimeout = opts.CarryTimeout
+	for _, u := range opts.CarryURLs {
+		if err := checkCarryURL(u); err != nil {
+			return nil, fmt.Errorf("examiner: %w", err)
+		}
+	}
+	e.CarryURLs = slices.Clone(opts.CarryURLs)
 
 	e.Fragment = opts.Fragment.Clone()
 	if e.Fragment == nil && strings.TrimSpace(opts.FragmentSpec) != "" {
@@ -488,6 +522,7 @@ type failureInfo struct {
 	general      *protocol.GeneralConfig
 	transportErr error // first error from the tunnel, nil if every endpoint answered
 	prober       bool
+	carryShort   bool // the probe passed, the required carry download fell short
 }
 
 // ExamineConfig tests one config. A result that did not pass carries a
@@ -520,6 +555,12 @@ func (e *Examiner) classifyFailure(ctx context.Context, r *Result, err error, in
 		return
 	case StatusTimeout:
 		r.FailureKind = FailSlow
+		return
+	}
+	if info.carryShort {
+		// The server answered through the tunnel, so a direct check of it
+		// would not explain the freeze.
+		r.FailureKind = FailStall
 		return
 	}
 	if info.prober {
@@ -765,6 +806,20 @@ func (e *Examiner) examine(ctx context.Context, pl *ParsedLink, info *failureInf
 		}
 	}
 
+	if e.DoCarryCheck {
+		if c := e.runCarry(ctx, client, &r); !c.Carried() {
+			if ctx.Err() != nil {
+				return canceledResult(r, ctx)
+			}
+			if e.RequireCarry {
+				info.carryShort = true
+				r.Status = StatusFailed
+				r.appendReason("carry check: " + r.CarryError)
+				return r, errors.New(r.Reason)
+			}
+		}
+	}
+
 	if e.DoSpeedtest {
 		e.runSpeedtest(ctx, client, &r)
 	}
@@ -807,23 +862,28 @@ func (e *Examiner) ExamineParsedWithRetries(ctx context.Context, pl *ParsedLink)
 	return best, err
 }
 
-// verdictRank orders statuses for picking the best of several attempts.
-func verdictRank(status string) int {
-	switch status {
+// verdictRank orders results for picking the best of several attempts. A
+// tunnel that answered but froze on the carry download ranks with a slow
+// one, above a dead attempt.
+func verdictRank(r Result) int {
+	switch r.Status {
 	case StatusPassed:
 		return 3
 	case StatusSemiPassed:
 		return 2
 	case StatusTimeout:
 		return 1
-	default:
-		return 0
+	case StatusFailed:
+		if r.FailureKind == FailStall {
+			return 1
+		}
 	}
+	return 0
 }
 
 // betterResult reports whether candidate should replace best.
 func betterResult(candidate, best Result) bool {
-	cr, br := verdictRank(candidate.Status), verdictRank(best.Status)
+	cr, br := verdictRank(candidate), verdictRank(best)
 	if cr != br {
 		return cr > br
 	}
@@ -977,6 +1037,50 @@ func (e *Examiner) runSpeedtest(ctx context.Context, client *http.Client, r *Res
 	} else {
 		r.UploadSpeed = speed
 	}
+}
+
+// carryWant is the carry payload in bytes.
+func (e *Examiner) carryWant() int64 {
+	if e.CarryKbAmount == 0 {
+		return DefaultCarryKB * 1000
+	}
+	return int64(e.CarryKbAmount) * 1000
+}
+
+// carryBudget is the time each carry URL gets, dial included.
+func (e *Examiner) carryBudget() time.Duration {
+	if e.CarryTimeout == 0 {
+		return DefaultCarryTimeout * time.Millisecond
+	}
+	return time.Duration(e.CarryTimeout) * time.Millisecond
+}
+
+// carryURLs returns the carry URLs, or the defaults.
+func (e *Examiner) carryURLs() []string {
+	if len(e.CarryURLs) == 0 {
+		return DefaultCarryURLs
+	}
+	return e.CarryURLs
+}
+
+// runCarry runs the carry check through the tunnel and records it on r.
+func (e *Examiner) runCarry(ctx context.Context, client *http.Client, r *Result) CarryResult {
+	// The core client's Timeout would cut the budget short; CheckCarry bounds
+	// each attempt itself.
+	carryClient := &http.Client{
+		Transport:     client.Transport,
+		CheckRedirect: client.CheckRedirect,
+		Jar:           client.Jar,
+	}
+	c := CheckCarry(ctx, carryClient, e.carryURLs(), e.carryWant(), e.carryBudget())
+	r.Carry = "short"
+	if c.Carried() {
+		r.Carry = "ok"
+	}
+	r.CarryBytes = c.Bytes
+	r.CarryMs = c.Elapsed.Milliseconds()
+	r.CarryError = c.Err
+	return c
 }
 
 // speedTester returns the configured speed test target, or the default.

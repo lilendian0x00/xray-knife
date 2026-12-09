@@ -53,6 +53,7 @@ const (
 	FailHTTPStatus    = "http-status"     // the tunnel works, the test URL answered an unexpected status
 	FailHTTPTimeout   = "http-timeout"    // server reachable, the request through the tunnel timed out
 	FailSlow          = "slow"            // answered, but slower than --mdelay
+	FailStall         = "stall"           // the tunnel answered small requests, but the carry download froze or was refused
 	FailCanceled      = "canceled"        // the run stopped before the test finished
 	FailOther         = "other"
 )
